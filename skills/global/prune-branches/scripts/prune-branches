@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: prune-branches [options]
+
+Plans the deletion of merged branches, locally and on a remote. Nothing is
+deleted unless --apply is given.
+
+  --apply           Delete the branches the plan marks DELETE.
+  --local           Only prune local branches.
+  --remote          Only prune remote branches.
+  --remote-name R   Remote to prune (default: origin).
+  --no-gh           Do not query GitHub. Squash-merged branches are then skipped.
+  --is-protected N  Exit 0 if branch name N is protected, 1 if not.
+  -h, --help        Show this help.
+
+Extra protected names: git config --add branch-prune.protect '<glob>'
+EOF
+}
+
+ENV_WORDS="main master trunk dev devel develop development staging stage stg production prod prd live release releases stable lts qa uat preview canary nightly"
+SEGMENT_WORDS="test testing sandbox demo alpha beta integration support maint maintenance env environment environments deploy deployment gh-pages"
+
+die() { printf 'prune-branches: %s\n' "$*" >&2; exit 2; }
+warn() { printf 'prune-branches: warning: %s\n' "$*" >&2; }
+
+is_protected_name() {
+  local name=$1 lower word pattern
+  lower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+  for word in $ENV_WORDS; do
+    case $lower in
+      "$word" | "$word"/* | "$word"-* | "$word"_* | "$word".*) return 0 ;;
+    esac
+  done
+  for word in $SEGMENT_WORDS; do
+    case $lower in
+      "$word" | "$word"/*) return 0 ;;
+    esac
+  done
+  case $lower in
+    *[-_.]stable | *[-_.]lts | *[-_.]release | *[-_.]prod | *[-_.]production | *[-_.]staging) return 0 ;;
+    v[0-9]* | [0-9]*.[0-9x]*) return 0 ;;
+  esac
+  while IFS= read -r pattern; do
+    [ -n "$pattern" ] || continue
+    # shellcheck disable=SC2254
+    case $name in $pattern) return 0 ;; esac
+  done <<EOF
+$(git config --get-all branch-prune.protect 2>/dev/null || true)
+EOF
+  return 1
+}
+
+APPLY=0
+ONLY_LOCAL=0
+ONLY_REMOTE=0
+REMOTE=origin
+USE_GH=1
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --apply) APPLY=1 ;;
+    --local) ONLY_LOCAL=1 ;;
+    --remote) ONLY_REMOTE=1 ;;
+    --remote-name) [ $# -ge 2 ] || die "--remote-name needs a value"; REMOTE=$2; shift ;;
+    --no-gh) USE_GH=0 ;;
+    --is-protected)
+      [ $# -ge 2 ] || die "--is-protected needs a branch name"
+      if is_protected_name "$2"; then exit 0; else exit 1; fi
+      ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+DO_LOCAL=1
+DO_REMOTE=1
+if [ $ONLY_LOCAL = 1 ] && [ $ONLY_REMOTE = 0 ]; then DO_REMOTE=0; fi
+if [ $ONLY_REMOTE = 1 ] && [ $ONLY_LOCAL = 0 ]; then DO_LOCAL=0; fi
+
+git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+git remote get-url "$REMOTE" >/dev/null 2>&1 || die "no remote named '$REMOTE'"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+: >"$tmp/open"
+: >"$tmp/merged"
+: >"$tmp/gh-protected"
+: >"$tmp/del-local"
+: >"$tmp/del-remote"
+
+git fetch --prune --quiet "$REMOTE" || die "git fetch --prune $REMOTE failed; refusing to plan from stale refs"
+
+default=$(git symbolic-ref --quiet --short "refs/remotes/$REMOTE/HEAD" 2>/dev/null || true)
+if [ -z "$default" ]; then
+  git remote set-head "$REMOTE" --auto >/dev/null 2>&1 || true
+  default=$(git symbolic-ref --quiet --short "refs/remotes/$REMOTE/HEAD" 2>/dev/null || true)
+fi
+[ -n "$default" ] || die "cannot find the default branch of '$REMOTE'; run: git remote set-head $REMOTE <branch>"
+default=${default#"$REMOTE"/}
+base="refs/remotes/$REMOTE/$default"
+git rev-list --first-parent "$base" >"$tmp/first-parent"
+
+gh_ok=0
+if [ $USE_GH = 1 ]; then
+  url=$(git remote get-url "$REMOTE")
+  gh_repo=""
+  case $url in
+    *github.com[:/]*) gh_repo=${url#*github.com[:/]}; gh_repo=${gh_repo%/}; gh_repo=${gh_repo%.git} ;;
+  esac
+  if [ -z "$gh_repo" ]; then
+    warn "'$REMOTE' is not on GitHub; squash-merged branches will be skipped"
+  elif ! command -v gh >/dev/null 2>&1; then
+    warn "gh is not installed; squash-merged branches will be skipped and open PRs are unknown"
+  elif gh pr list -R "$gh_repo" --state open --limit 1000 \
+         --json number,headRefName,baseRefName,isCrossRepository \
+         --jq '.[] | [.number, .headRefName, .baseRefName, .isCrossRepository] | @tsv' >"$tmp/open" 2>/dev/null &&
+       gh pr list -R "$gh_repo" --state merged --limit 1000 \
+         --json number,headRefName,headRefOid,isCrossRepository \
+         --jq '.[] | select(.isCrossRepository | not) | [.headRefName, .headRefOid, .number] | @tsv' >"$tmp/merged" 2>/dev/null; then
+    gh_ok=1
+    gh api --paginate "repos/$gh_repo/branches?protected=true&per_page=100" --jq '.[].name' >"$tmp/gh-protected" 2>/dev/null ||
+      warn "could not list GitHub-protected branches; GitHub will still refuse to delete them"
+  else
+    warn "gh could not read pull requests for $gh_repo; squash-merged branches will be skipped and open PRs are unknown"
+  fi
+fi
+
+open_pr_for() { awk -F'\t' -v b="$1" '$4 == "false" && $2 == b { print $1; exit }' "$tmp/open"; }
+merged_pr_for() { awk -F'\t' -v b="$1" -v s="$2" '$1 == b && $2 == s { print $3; exit }' "$tmp/merged"; }
+is_open_pr_base() { awk -F'\t' -v b="$1" '$3 == b { f = 1 } END { exit !f }' "$tmp/open"; }
+is_gh_protected() { grep -Fxq -- "$1" "$tmp/gh-protected"; }
+
+verdict=""
+reason=""
+classify() {
+  local name=$1 sha=$2 pr
+  verdict=KEEP
+  if [ "$name" = "$default" ]; then reason="default branch"; return; fi
+  if is_protected_name "$name"; then reason="protected name"; return; fi
+  if is_gh_protected "$name"; then reason="protected on GitHub"; return; fi
+  if is_open_pr_base "$name"; then reason="base of an open PR"; return; fi
+  pr=$(open_pr_for "$name")
+  if [ -n "$pr" ]; then reason="open PR #$pr"; return; fi
+  pr=$(merged_pr_for "$name" "$sha")
+  if [ -n "$pr" ]; then verdict=DELETE; reason="merged in PR #$pr"; return; fi
+  if git merge-base --is-ancestor "$sha" "$base"; then
+    if grep -Fxq "$sha" "$tmp/first-parent"; then
+      verdict=SKIP; reason="no commits of its own (new branch, or fast-forward merge)"
+    else
+      verdict=DELETE; reason="merged into $default"
+    fi
+    return
+  fi
+  verdict=ACTIVE
+  reason="has unmerged commits"
+}
+
+row() { printf '%-7s %-7s %-45s %s\n' "$1" "$2" "$3" "$4"; }
+
+active_local=0
+active_remote=0
+
+if [ $DO_LOCAL = 1 ]; then
+  current=$(git branch --show-current 2>/dev/null || true)
+  git worktree list --porcelain | sed -n 's|^branch refs/heads/||p' >"$tmp/worktrees"
+  git for-each-ref --format='%(refname:short)%09%(objectname)%09%(upstream:track)' refs/heads >"$tmp/local"
+  while IFS=$'\t' read -r name sha track; do
+    if [ "$name" = "$current" ]; then
+      row KEEP local "$name" "current branch"; continue
+    fi
+    if grep -Fxq -- "$name" "$tmp/worktrees"; then
+      row KEEP local "$name" "checked out in a worktree"; continue
+    fi
+    classify "$name" "$sha"
+    if [ "$verdict" = ACTIVE ] && [ "$track" = "[gone]" ]; then
+      verdict=SKIP; reason="remote branch deleted, but merge not confirmed"
+    fi
+    case $verdict in
+      ACTIVE) active_local=$((active_local + 1)) ;;
+      DELETE) printf '%s\t%s\n' "$name" "$sha" >>"$tmp/del-local"; row "$verdict" local "$name" "$reason" ;;
+      *) row "$verdict" local "$name" "$reason" ;;
+    esac
+  done <"$tmp/local"
+fi
+
+if [ $DO_REMOTE = 1 ]; then
+  git for-each-ref --format='%(refname)%09%(objectname)' "refs/remotes/$REMOTE/" >"$tmp/remote"
+  while IFS=$'\t' read -r ref sha; do
+    name=${ref#"refs/remotes/$REMOTE/"}
+    if [ "$name" = HEAD ]; then continue; fi
+    classify "$name" "$sha"
+    if [ "$verdict" = DELETE ] && [ $gh_ok = 0 ] && [ $USE_GH = 1 ]; then
+      verdict=SKIP; reason="merged, but open PRs could not be checked"
+    fi
+    case $verdict in
+      ACTIVE) active_remote=$((active_remote + 1)) ;;
+      DELETE) printf '%s\t%s\n' "$name" "$sha" >>"$tmp/del-remote"; row "$verdict" remote "$REMOTE/$name" "$reason" ;;
+      *) row "$verdict" remote "$REMOTE/$name" "$reason" ;;
+    esac
+  done <"$tmp/remote"
+fi
+
+n_local=$(wc -l <"$tmp/del-local" | tr -d ' ')
+n_remote=$(wc -l <"$tmp/del-remote" | tr -d ' ')
+printf '\nDefault branch: %s/%s. Active, left alone: %s local, %s remote.\n' "$REMOTE" "$default" "$active_local" "$active_remote"
+
+if [ $APPLY = 0 ]; then
+  printf 'Dry run. --apply would delete %s local and %s remote branches.\n' "$n_local" "$n_remote"
+  exit 0
+fi
+
+if [ "$n_local" = 0 ] && [ "$n_remote" = 0 ]; then
+  printf 'Nothing to delete.\n'
+  exit 0
+fi
+
+log="$(git rev-parse --absolute-git-dir)/prune-branches.log"
+printf '# %s  remote=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$REMOTE" >>"$log"
+failed=0
+
+while IFS=$'\t' read -r name sha; do
+  if git branch -D "$name" >/dev/null 2>&1; then
+    printf 'git branch %q %s\n' "$name" "$sha" >>"$log"
+    row DELETED local "$name" "${sha:0:12}"
+  else
+    failed=$((failed + 1)); row FAILED local "$name" "git branch -D failed"
+  fi
+done <"$tmp/del-local"
+
+while IFS=$'\t' read -r name sha; do
+  if git push --quiet --force-with-lease="refs/heads/$name:$sha" "$REMOTE" ":refs/heads/$name" 2>"$tmp/push-err"; then
+    printf 'git push %q %s:refs/heads/%q\n' "$REMOTE" "$sha" "$name" >>"$log"
+    row DELETED remote "$REMOTE/$name" "${sha:0:12}"
+  else
+    failed=$((failed + 1)); row FAILED remote "$REMOTE/$name" "$(head -n 1 "$tmp/push-err")"
+  fi
+done <"$tmp/del-remote"
+
+printf '\nRestore commands appended to %s\n' "$log"
+[ $failed = 0 ] || { printf '%s deletions failed.\n' "$failed"; exit 1; }

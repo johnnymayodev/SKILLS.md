@@ -34,12 +34,16 @@ For a code review, ask each delegate for a score out of 10.
 Count each full review pass as one round.
 A fresh review after fixes starts a new round.
 
+If the user sets a target score, never tell a delegate the target, in the
+brief or anywhere else. Once a delegate scores at or above the target, it
+does not review again; later rounds include only delegates still below it.
+
 If a delegate gives no score, write `no score`. Do not invent one.
 Put the same results in the final reply only.
 
 If you agree with their recommendations, make the changes and request a fresh
 review after. Continue this process until all delegates are satisfied with the
-outcome.
+outcome, or every delegate has reached the target score.
 
 Do not let repeated reviews result in scope creep. It is your job to fight to
 keep scope limited.
